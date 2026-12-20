@@ -6,18 +6,40 @@ on:
     tags: 'rapidgzip-v*.*.*'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  Tarball:
-    runs-on: ubuntu-latest
+  Check-Version:
+    runs-on: ubuntu-slim
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
+        persist-credentials: false
+        submodules: recursive
+
+    - name: Check source version against tag
+      shell: bash
+      run: |
+        if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+          python3 .github/workflows/check-version.py "${GITHUB_REF_NAME}" --check-changelog
+        else
+          python3 .github/workflows/check-version.py
+        fi
+
+  Tarball:
+    needs: Check-Version
+    runs-on: ubuntu-slim
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
         submodules: recursive
 
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
-        python-version: '3.14'
+        python-version: '3.15'
 
     - name: Install Dependencies
       run: |
@@ -29,39 +51,59 @@ jobs:
       run: python3 -m build --sdist
 
     - name: Check Wheels
-      run: twine check python/rapidgzip/dist/*
+      run: twine check --strict python/rapidgzip/dist/*
 
-    - name: Publish Tarball to PyPI
-      if: startsWith(github.ref, 'refs/tags/')
-      env:
-        TWINE_PASSWORD: ${{ secrets.TWINE_PASSWORD_RAPIDGZIP }}
-      working-directory: python/rapidgzip
-      run: twine upload --skip-existing -u __token__ dist/*
-
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: rapidgzip-tarball
         path: "python/rapidgzip/dist/*.tar.gz"
+        if-no-files-found: error
 
   Wheels:
+    needs: Check-Version
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [macos-14, macos-15, macos-15-intel, ubuntu-24.04-arm, ubuntu-latest, windows-latest]
+        os:
+        - macos-26
+        - ubuntu-24.04-arm
+        - ubuntu-24.04
+        - windows-latest
         archs: [auto64]
         manylinux-image: [manylinux_2_28]
-        # Build with both x86-64 (macos-13) and ARM64 (macos-14) runners.
-        # For some reason, macos-14-latest seems to use macos-14-arm64, but when I try to specify macos-14-arm64
-        # directly, then the actions does not find any runner to run on and macos-14 also uses arm64...
-        # https://github.com/actions/runner-images/blob/main/images/macos/macos-14-Readme.md
+        abi3: [false, true]
+        # MACOSX_DEPLOYMENT_TARGET pins the wheel tag, so building on newer macOS runners does not raise
+        # the minimum supported macOS version. macos-26 is arm64 and cross-compiles x86_64 wheels using
+        # Xcode; cibuildwheel tests the x86_64 wheels through Rosetta 2.
         #
         # manylinux1 is not supported anymore because it won't compile C++17 code
         # manylinux2010 runs into this problem https://github.com/pypa/cibuildwheel/issues/1001
         # MacOS and Windows ignore the manylinux-image version because they are not Linux.
         include:
-        - os: ubuntu-latest
+        - os: ubuntu-24.04
           manylinux-image: manylinux_2_28
           archs: auto32
+          abi3: false
+        - os: ubuntu-24.04
+          manylinux-image: manylinux_2_28
+          archs: auto32
+          abi3: true
+        - os: ubuntu-26.04
+          manylinux-image: manylinux_2_28
+          archs: ppc64le
+          abi3: true
+          qemu: true
+        - os: ubuntu-26.04
+          manylinux-image: manylinux_2_28
+          archs: s390x
+          abi3: true
+          qemu: true
+        - os: ubuntu-26.04
+          manylinux-image: manylinux_2_31
+          archs: armv7l
+          abi3: true
+          qemu: true
     env:
       # By default, both build (https://pypi.org/project/build/)
       # and cibuildwheel (https://pypi.org/project/cibuildwheel/) seem to try to compile for macOS 10.9
@@ -90,14 +132,25 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
+        persist-credentials: false
         submodules: recursive
 
-    - name: Set up Python
-      uses: actions/setup-python@v5
+    - uses: docker/setup-qemu-action@v4
+      if: matrix.qemu == true
       with:
-        python-version: '3.14'
+        platforms: all
+
+    - name: Enable problem matchers
+      run: |
+        echo "::add-matcher::.github/problem-matchers/${{ runner.os == 'Windows' && 'msvc' || 'gcc' }}.json"
+        echo "::add-matcher::.github/problem-matchers/wheel-contents.json"
+
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.15'
 
     - name: Install Dependencies
       # cibuildwheel-2.23.3 fails with:
@@ -106,7 +159,7 @@ jobs:
       #  -> fails because it is 404 now :( This means I have to drop Python 3.8 support.
       run: |
         python3 -m pip install --upgrade pip
-        python3 -m pip install --upgrade-strategy eager --upgrade cython twine cibuildwheel~=3.0 build requests
+        python3 -m pip install --upgrade-strategy eager --upgrade cython twine check-wheel-contents abi3audit cibuildwheel~=4.3 build requests
 
     - name: Install NASM (Windows)
       if: "startsWith(matrix.os, 'windows')"
@@ -114,125 +167,140 @@ jobs:
         python3 .github/workflows/install-python-on-windows.py
         echo "${PWD}/nasm" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-    - name: Build Tarball
-      working-directory: python/rapidgzip
-      run: python3 -m build --sdist
-
     - name: Build Musllinux Wheels
-      if: "startsWith(matrix.os , 'ubuntu')"
+      if: "startsWith(matrix.os, 'ubuntu')"
       env:
         # The Musllinux containers are based on Alpine and therefore
         # "apk add" needs to be used instead of "yum install".
         # https://cibuildwheel.readthedocs.io/en/stable/options/
         CIBW_ARCHS: ${{ matrix.archs }}
         CIBW_MANYLINUX_X86_64_IMAGE: ${{ matrix.manylinux-image }}
-        CIBW_BEFORE_ALL_LINUX: "uname -a; apk add nasm"
+        CIBW_MANYLINUX_I686_IMAGE: ${{ matrix.manylinux-image }}
+        CIBW_MANYLINUX_PPC64LE_IMAGE: ${{ matrix.manylinux-image }}
+        CIBW_MANYLINUX_S390X_IMAGE: ${{ matrix.manylinux-image }}
+        CIBW_MANYLINUX_ARMV7L_IMAGE: ${{ matrix.manylinux-image }}
+        CIBW_BEFORE_ALL_LINUX: 'uname -a; if [ "$(uname -m)" = x86_64 ]; then apk add nasm; fi'
         CIBW_BUILD_VERBOSITY: 1
-        CIBW_BUILD: "*musllinux*"
+        # The cp314 abi3 wheel covers CPython 3.14+ GIL builds. Build per-version wheels for
+        # CPython 3.11-3.13, free-threaded builds, and PyPy. abi3t is not used yet because Cython
+        # does not provide released support for it.
+        CIBW_BUILD: ${{ matrix.abi3 && 'cp314-*musllinux*' || 'cp311-*musllinux* cp312-*musllinux* cp313-*musllinux* cp3??t-*musllinux*' }}
         # Skip cp14t on Windows because it has problems:
         # https://github.com/pypa/cibuildwheel/issues/2676
         CIBW_SKIP: "*cp3??t-win*"
-        CIBW_ENABLE: "pypy"
-
+        CIBW_ENABLE: ''
+        CIBW_ENVIRONMENT: ${{ matrix.abi3 && 'RAPIDGZIP_ABI3=enable' || '' }}
+        CIBW_TEST_COMMAND: >-
+          python -c "import gzip, io, rapidgzip;
+          data = bytes(range(256)) * 512;
+          reader = rapidgzip.RapidgzipFile(io.BytesIO(gzip.compress(data)));
+          assert reader.read() == data;
+          reader.seek(65536);
+          assert reader.read(16) == data[65536:65552];
+          print('rapidgzip test passed', rapidgzip.__version__)"
       run: python -m cibuildwheel --output-dir dist python/rapidgzip
 
     - name: Build CPython Wheels
       env:
         # https://cibuildwheel.readthedocs.io/en/stable/options/
-        CIBW_ARCHS: ${{ matrix.archs }}
+        CIBW_ARCHS: ${{ startsWith(matrix.os, 'macos') && 'arm64 x86_64' || matrix.archs }}
         CIBW_MANYLINUX_X86_64_IMAGE: ${{ matrix.manylinux-image }}
-        CIBW_BEFORE_ALL_LINUX: "uname -a; yum install -y nasm"
+        CIBW_MANYLINUX_I686_IMAGE: ${{ matrix.manylinux-image }}
+        CIBW_MANYLINUX_PPC64LE_IMAGE: ${{ matrix.manylinux-image }}
+        CIBW_MANYLINUX_S390X_IMAGE: ${{ matrix.manylinux-image }}
+        CIBW_MANYLINUX_ARMV7L_IMAGE: ${{ matrix.manylinux-image }}
+        CIBW_BEFORE_ALL_LINUX: 'uname -a; if [ "$(uname -m)" = x86_64 ]; then yum install -y nasm; fi'
         CIBW_BEFORE_ALL_MACOS: |
           brew install nasm;
           export PATH="$PATH:/usr/local/bin"
         CIBW_BUILD_VERBOSITY: 1
+        # The cp314 abi3 wheel covers CPython 3.14+ GIL builds. Build per-version wheels for
+        # CPython 3.11-3.13, free-threaded builds, and PyPy. abi3t is not used yet because Cython
+        # does not provide released support for it.
+        CIBW_BUILD: ${{ matrix.abi3 && 'cp314-*' || 'cp311-* cp312-* cp313-* cp3??t-* pp3*' }}
+        # Skip musllinux here; the dedicated musllinux step builds those with apk instead of yum.
         # Skip cp14t on Windows because it has problems:
         # https://github.com/pypa/cibuildwheel/issues/2676
         CIBW_SKIP: "*musllinux* *cp3??t-win*"
-        CIBW_ENABLE: "pypy"
-
+        CIBW_ENABLE: ${{ !matrix.abi3 && !matrix.qemu && 'pypy' || '' }}
+        CIBW_ENVIRONMENT: ${{ matrix.abi3 && 'RAPIDGZIP_ABI3=enable' || '' }}
+        CIBW_TEST_COMMAND: >-
+          python -c "import gzip, io, rapidgzip;
+          data = bytes(range(256)) * 512;
+          reader = rapidgzip.RapidgzipFile(io.BytesIO(gzip.compress(data)));
+          assert reader.read() == data;
+          reader.seek(65536);
+          assert reader.read(16) == data[65536:65552];
+          print('rapidgzip test passed', rapidgzip.__version__)"
       run: python -m cibuildwheel --output-dir dist python/rapidgzip
 
-    - name: Check Wheels
-      run: twine check dist/* python/rapidgzip/dist/*
+    - name: Check Distributions
+      run: twine check --strict dist/*
 
+    # delvewheel produces Windows wheels with Root-Is-Purelib: false and a .data/platlib directory,
+    # which check-wheel-contents rejects as an invalid wheel even though pip installs it.
+    - name: Check Wheel Contents
+      if: "!startsWith(matrix.os, 'windows')"
+      shell: bash
+      run: |
+        # auditwheel adds an <package>.libs/ directory to repaired wheels.
+        # Ignore W003,W009,W010, which fail on musllinux.
+        check-wheel-contents --no-config --ignore W003,W009,W010 dist/*.whl
+
+    - name: Audit ABI3 wheels
+      if: matrix.abi3
+      shell: bash
+      run: abi3audit --strict dist/*.whl
+
+    # auto32 and QEMU cross-architecture wheels run inside cibuildwheel via CIBW_TEST_COMMAND;
+    # the host interpreter cannot install them. Non-abi3 wheels target Python 3.11-3.13 while the
+    # host interpreter is 3.15.
     - name: Install Wheel
-      if: ${{ matrix.archs != 'auto32' }}
+      if: ${{ matrix.abi3 && matrix.archs != 'auto32' && matrix.qemu != true }}
       run: python3 -m pip install --no-index --find-links dist rapidgzip
 
     - name: Test Wheel ISA-L support
-      if: ${{ matrix.archs != 'auto32' && !startsWith(matrix.os, 'macos') }}
+      if: ${{ matrix.abi3 && matrix.archs != 'auto32' && matrix.qemu != true && !startsWith(matrix.os, 'macos') }}
       shell: bash
       run: "rapidgzip --oss-attributions | grep -i ISA-L"
 
-    - uses: actions/upload-artifact@v4
-      if: matrix.os == 'ubuntu-latest' && matrix.archs == 'auto64' && matrix.manylinux-image == 'manylinux_2_28'
+    - uses: actions/upload-artifact@v7
       with:
-        name: wheels-${{ matrix.os }}-${{ matrix.manylinux-image }}-${{ matrix.archs }}
-        path: "dist/*-cp31*manylinux*.whl"
+        name: wheels${{ matrix.abi3 && '-abi3' || '' }}-${{ matrix.os }}-${{ matrix.archs }}
+        path: "dist/*.whl"
+        if-no-files-found: error
 
-    - name: Publish Wheels to PyPI
-      if: startsWith(github.ref, 'refs/tags/')
-      env:
-        TWINE_PASSWORD: ${{ secrets.TWINE_PASSWORD_RAPIDGZIP }}
-      run: twine upload --skip-existing -u __token__ dist/*
-
-  Deploy-AUR:
+  Publish:
+    needs: [Tarball, Wheels]
     if: startsWith(github.ref, 'refs/tags/')
-    needs: Tarball
     runs-on: ubuntu-latest
-    container:
-      image: archlinux
-
+    # Configure this environment under the PyPI project's trusted publishers:
+    #   owner: mxmlnkn, repository: rapidgzip, workflow: wheels-rapidgzip.yml, environment: pypi
+    environment:
+      name: pypi
+      url: https://pypi.org/p/rapidgzip
+    permissions:
+      id-token: write
+      contents: read
     steps:
-    - name: Set Up Non-Root User  # Because makepkg is an ass and forbids root from using it
-      run: |
-        groupadd sudo
-        useradd -m -G sudo user
-        echo '%sudo   ALL=(ALL:ALL) NOPASSWD: ALL' >> /etc/sudoers
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
 
-    - name: Install System Dependencies
-      run: |
-        pacman -Syu --noconfirm
-        pacman -Sy --noconfirm base-devel git python python-pip python-setuptools rhash openssh
+    - name: Download all distributions
+      uses: actions/download-artifact@v7
+      with:
+        path: dist
+        merge-multiple: true
 
-    - name: Clone Repository
-      env:
-        RAPIDGZIP_AUR_SSH: ${{ secrets.RAPIDGZIP_AUR_SSH }}
-      run: |
-        chmod a+rwx .
-        chown user .
-        su user -c 'mkdir -p "$HOME/.ssh/"'
-        su user -c 'echo "$RAPIDGZIP_AUR_SSH" > "$HOME/.ssh/aur"'
-        su user -c 'echo -e "Host aur.archlinux.org\n  IdentityFile ~/.ssh/aur\n  User mxmln\n  StrictHostKeyChecking no" > "$HOME/.ssh/config"'
-        su user -c 'chmod 0600 "$HOME/.ssh/config" "$HOME/.ssh/aur"'
-        su user -c 'chmod 0700 "$HOME/.ssh/"'
-        su user -c 'git clone ssh://aur@aur.archlinux.org/python-rapidgzip.git .'
+    - name: Publish to PyPI with provenance
+      uses: pypa/gh-action-pypi-publish@release/v1
+      with:
+        packages-dir: dist/
+        attestations: true
+        verify-metadata: false
+        print-hash: true
+        skip-existing: true
 
-    - name: Update PKGBUILD
-      run: |
-        # Annoyingly, --no-deps is not sufficient and building the wheels would still be triggered even
-        # just for downloading the source tarball! But, --no-build-isolation seems to avoid that:
-        # https://discuss.python.org/t/pip-download-just-the-source-packages-no-building-no-metadata-etc/4651/7
-        pip download --no-binary :all: --no-deps --no-build-isolation rapidgzip
-        pkgver=$( echo rapidgzip-*.tar.gz | sed -E 's|rapidgzip-([0-9.]*).*[.]tar.gz|\1|' )
-        blake2b=$( python3 -c 'import hashlib, sys; h=hashlib.blake2b(digest_size=256 // 8); h.update(open(sys.argv[1], "rb").read()); print(h.digest().hex())' rapidgzip-*.tar.gz )
-        # Update PKGBUILD
-        sed -i "s|pkgver=.*|pkgver=$pkgver|" PKGBUILD
-        sed -i "s|sha256sums=.*|sha256sums=('$( rhash -p"%x{sha-256}" rapidgzip-*.tar.gz )')|" PKGBUILD
-        sed -i -E "s|(.*pythonhosted.org/packages)/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]*/(.*)|\1/${blake2b:0:2}/${blake2b:2:2}/${blake2b:4}/\2|" PKGBUILD
-        su user -c 'makepkg --printsrcinfo > .SRCINFO'
-        su user -c 'git add -f PKGBUILD .SRCINFO'
-        su user -c 'git config --local user.email "mxmlnknp@gmail.com"'
-        su user -c 'git config --local user.name "Maximilian Knespel"'
-        su user -c "git commit -m 'Update to $pkgver'"
-        su user -c 'git show'
-
-    - name: Test PKGBUILD
-      run: |
-        su user -c 'makepkg -s --noconfirm'
-        su user -c 'makepkg --noconfirm --install python-rapidgzip-*.tar.zst'
-
-    - name: Push PKGBUILD
-      run: |
-        su user -c 'git push'
+  # AUR deployment was removed because python-rapidgzip moved to the official Arch repository:
+  # https://archlinux.org/packages/extra/x86_64/python-rapidgzip/

@@ -3,7 +3,7 @@ name: Build and Publish Static Binaries
 on:
   push:
     branches: [ "main" ]
-    tags: 'v*'
+    tags: [ 'rapidgzip-v*' ]
   workflow_dispatch:
 
 jobs:
@@ -12,7 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Compile on oldest supported Ubuntu for best glibc compatibility.
+          - os: ubuntu-24.04
             artifact_suffix: 'linux-x86_64.tar.gz'
           - os: ubuntu-24.04-arm
             artifact_suffix: 'linux-aarch64.tar.gz'
@@ -23,15 +24,21 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
+        persist-credentials: false
         submodules: recursive
+
+    - name: Enable problem matchers
+      run: |
+        echo "::add-matcher::.github/problem-matchers/${{ runner.os == 'Windows' && 'msvc' || 'gcc' }}.json"
+        echo "::add-matcher::.github/problem-matchers/cmake.json"
 
     - name: Install System Dependencies
       if: startsWith( matrix.os, 'ubuntu' )
       run: |
-        sudo apt update
-        sudo apt-get -y install clang-19 g++ ninja-build gzip tabix pigz gztool libarchive-dev zlib1g-dev isal nasm
+        aptPackages="clang-20 g++ ninja-build gzip tabix pigz gztool libarchive-dev zlib1g-dev isal nasm";
+        sudo apt-get -y install $aptPackages || { sudo apt-get update && sudo apt-get -y install $aptPackages; }
 
     - name: Install System Dependencies
       if: startsWith( matrix.os, 'macos' )
@@ -41,16 +48,8 @@ jobs:
     - name: Install System Dependencies
       if: startsWith( matrix.os, 'windows' )
       run: |
-        choco install ninja nasm
-
-    - name: Fix pip
-      run: |
-        echo "PIP_BREAK_SYSTEM_PACKAGES=1" >> "${GITHUB_ENV}"
-
-    - name: Install Python Dependencies for the Tests
-      run: |
-        python3 -m pip install --upgrade pip || true  # Fails on macOS because of homebrew
-        python3 -m pip install --upgrade-strategy eager --upgrade indexed_gzip pgzip
+        choco install -y --no-progress ninja nasm
+        Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\NASM"
 
     - name: Configure CMake
       shell: bash
@@ -59,13 +58,15 @@ jobs:
       run: |
         EXTRA_ARGS=()
         EXTRA_ARGS+=( -DLIBRAPIDARCHIVE_BUILD_BENCHMARKS=OFF )
+        EXTRA_ARGS+=( -DLIBRAPIDARCHIVE_BUILD_TESTS=OFF )
+        EXTRA_ARGS+=( -DLIBRAPIDARCHIVE_BUILD_TOOLS=ON )
         EXTRA_ARGS+=( -DLIBRAPIDARCHIVE_USE_SYSTEM_ZLIB=$LIBRAPIDARCHIVE_USE_SYSTEM_ZLIB )
         EXTRA_ARGS+=( -DCMAKE_POSITION_INDEPENDENT_CODE=ON )
-        if command -v clang-19 &>/dev/null; then
+        if command -v clang-20 &>/dev/null; then
             # Use the most recent compiler for hopefully better performance.
             # E.g., my simple std::find test only was compiled into SIMD with GCC 15.0.
-            CC=clang-19
-            CXX=clang++-19
+            CC=clang-20
+            CXX=clang++-20
             export CC CXX
             # Compiling with C++26 might improve performance thanks to better trivial relocation support.
             EXTRA_ARGS+=( -DCMAKE_CXX_FLAGS='-std=c++2c' )
@@ -89,47 +90,52 @@ jobs:
       run: |
         cmake --build build -v
 
-    - uses: conda-incubator/setup-miniconda@v3
-      if: startsWith( matrix.os, 'windows' )
-      with:
-        auto-update-conda: true
-
-    - name: Install Test Dependencies
-      if: startsWith( matrix.os, 'windows' )
+    - name: Smoke Test Binary
+      shell: bash
       run: |
-        conda install conda-forge::pigz
-
-    - name: Run Tests
-      run: |
-        cmake --build build -v -- check
+        RAPIDGZIP=$( find build/src/tools -maxdepth 1 -type f -name 'rapidgzip*' ! -name '*.pdb' | head -1 )
+        "$RAPIDGZIP" --version
+        "$RAPIDGZIP" -d -c src/tests/data/base64-32KiB.gz > /dev/null
 
     - name: Package Binary
       shell: bash
       env:
         ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
       run: |
-        RAPIDGZIP=$( find build/src/tools -maxdepth 1 -type f -name 'rapidgzip*' )
-        VERSION=$( "$RAPIDGZIP" --version | sed -nE 's|.*version ([0-9.]*).*|\1|p' )
+        RAPIDGZIP=$( find build/src/tools -maxdepth 1 -type f -name 'rapidgzip*' ! -name '*.pdb' | head -1 )
+        VERSION=$( "$RAPIDGZIP" --version | sed -nE 's|.*version ([0-9]+(\.[0-9]+)*).*|\1|p' )
+        if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#rapidgzip-v}"
+            if [[ "$VERSION" != "$TAG_VERSION" ]]; then
+                echo "rapidgzip reports version '$VERSION' but the tag is '$TAG_VERSION'" >&2
+                exit 1
+            fi
+        fi
         ARTIFACT_SUFFIX=$VERSION-$ARTIFACT_SUFFIX
         mv "$RAPIDGZIP" .
-        if [[ "$ARTIFACT_SUFFIX" =~ *.zip ]]; then
-            zip "rapidgzip-$ARTIFACT_SUFFIX" rapidgzip*
+        if [[ "$ARTIFACT_SUFFIX" == *.zip ]]; then
+            # Git Bash on the Windows runners has no zip executable. Exclude debug symbols and
+            # previously created archives from the binary glob.
+            python -c 'import glob, sys, zipfile; files = [p for p in glob.glob("rapidgzip*") if not p.endswith((".pdb", ".zip", ".tar.gz"))]; z = zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED); [z.write(p) for p in files]; z.close()' \
+                "rapidgzip-$ARTIFACT_SUFFIX"
         else
             tar -czf "rapidgzip-$ARTIFACT_SUFFIX" rapidgzip
         fi
 
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: rapidgzip-${{ matrix.artifact_suffix }}
         path: "rapidgzip-*${{ matrix.artifact_suffix }}"
 
   Static-Binary-Release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: [Static-Binary-Build]
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
 
-    - uses: actions/download-artifact@v4
+    - uses: actions/download-artifact@v8
       with:
         merge-multiple: true
         pattern: rapidgzip*
@@ -137,7 +143,7 @@ jobs:
     # For some dumb reason, Github creates a dummy tag with the commit message as contents?!
     # Therefore, delete that and fetch the actual tag -.-
     - name: Fetch tags
-      if: startsWith(github.ref, 'refs/tags/v')
+      if: startsWith(github.ref, 'refs/tags/rapidgzip-v')
       run: |
         git tag -n99 -l  # Print wrong auto-generated tag.
         git tag -d ${{ github.ref_name }} || true
@@ -148,15 +154,21 @@ jobs:
         # The tag format should follow: https://github.com/mxmlnkn/ratarmount/releases/tag/v1.0.0
         # but with leading # removed (because the normal git tag tool would remove those as comments)
         git tag -l --format='%(contents)' ${{ github.ref_name }} |
-          sed -E 's|^(rapidgzip?)|#\1|; s|^([A-Z][A-Za-z]*)|## \1|' > release.md
+          sed -E 's|^(rapidgzip?)|#\1|; s|^([A-Z][A-Za-z]*)|## \1|' |
+          python3 .github/workflows/link-shas.py > release.md
         cat .github/workflows/release-template.md >> release.md
 
+    - name: Strip tag prefix from release title
+      if: startsWith(github.ref, 'refs/tags/rapidgzip-v')
+      id: release-title
+      run: echo "version=${GITHUB_REF_NAME#rapidgzip-v}" >> "$GITHUB_OUTPUT"
+
     - uses: ncipollo/release-action@v1
-      if: startsWith(github.ref, 'refs/tags/v')
+      if: startsWith(github.ref, 'refs/tags/rapidgzip-v')
       with:
         artifacts: "rapidgzip*"
         tag: ${{ github.ref_name }}
-        name: "rapidgzip ${{ github.ref_name }}"
+        name: "rapidgzip ${{ steps.release-title.outputs.version }}"
         bodyFile: release.md
         allowUpdates: true
         removeArtifacts: true

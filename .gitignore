@@ -175,5 +175,7 @@ latex.out/
 *.ilg
 *.ind
 
+python/**/*.asm
+
 # Audit trail written by the pre-commit hook - committed by design.
 !.audit/*.log

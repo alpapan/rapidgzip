@@ -12,22 +12,39 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     strategy:
+      fail-fast: false
       matrix:
         # Building on MacOS fails for some reason with:
         # ld: unsupported tapi file type '!tapi-tbd' in YAML file '/Applications/Xcode_14.2.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib/libSystem.tbd' for architecture x86_64
         # The only real difference to indexed_bzip2 is the NASM build requirement, so that might be the problem?
         # Disabling ISA-L does not help. It might be an issue with zlib then?
-        os: [ubuntu-latest]
+        os: [ubuntu-24.04]
+        # Keep this in sync with conda_build_config.yaml. One matrix job builds each variant in parallel.
+        python-version: ['3.11', '3.12', '3.13', '3.14']
 
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
       with:
+        persist-credentials: false
         submodules: recursive
 
-    - uses: conda-incubator/setup-miniconda@v3
+    - name: Enable problem matchers
+      run: |
+        echo "::add-matcher::.github/problem-matchers/${{ runner.os == 'Windows' && 'msvc' || 'gcc' }}.json"
+
+    - name: Check source version against tag
+      shell: bash
+      run: |
+        if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+          python3 .github/workflows/check-version.py "${GITHUB_REF_NAME}" --check-changelog
+        else
+          python3 .github/workflows/check-version.py
+        fi
+
+    - uses: conda-incubator/setup-miniconda@v4
       with:
         auto-update-conda: true
 
@@ -62,7 +79,7 @@ jobs:
       shell: bash -l {0}
       working-directory: python/rapidgzip/conda
       run: |
-        conda build .
+        conda-build --python ${{ matrix.python-version }} .
 
     - name: Publish Conda Packages
       if: ${{ startsWith(github.ref, 'refs/tags/rapidgzip-v') }}
@@ -72,4 +89,4 @@ jobs:
         ANACONDA_TOKEN: ${{ secrets.ANACONDA_TOKEN }}
       run: |
         conda config --set anaconda_upload yes
-        conda build --token "$ANACONDA_TOKEN" .
+        conda-build --token "$ANACONDA_TOKEN" --python ${{ matrix.python-version }} .
